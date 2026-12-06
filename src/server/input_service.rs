@@ -1316,6 +1316,12 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
             }
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    if evt_type == MOUSE_TYPE_UP {
+        press_click_up_modifiers(buttons, &evt.modifiers, &mut en, &mut to_release);
+    }
+    #[cfg(not(target_os = "macos"))]
+    delay_click_modifiers(evt_type, buttons, &to_release);
     match evt_type {
         MOUSE_TYPE_MOVE => {
             // Switching back to absolute movement implicitly disables relative mouse mode.
@@ -1466,8 +1472,81 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
         _ => {}
     }
     #[cfg(not(target_os = "macos"))]
+    delay_click_modifiers(evt_type, buttons, &to_release);
+    #[cfg(not(target_os = "macos"))]
     for key in to_release {
         en.key_up(key.clone());
+    }
+}
+
+// Ctrl/Shift sent only with a click (e.g. the mobile key bar) are released right
+// after the button down, but GTK4 selects on the button up, so the up presses
+// them again. Linux and VMware guests read keyboard and mouse from separate
+// devices that can reorder events of the same instant, so the modifiers are kept
+// apart from the button up and, on Linux (GNOME needs them at the press too),
+// from the down. No sleep inside a tokio runtime (portable service IPC loop).
+#[cfg(not(target_os = "macos"))]
+fn delay_click_modifiers(evt_type: i32, buttons: i32, pressed: &[&Key]) {
+    let needed = evt_type == MOUSE_TYPE_UP
+        || (cfg!(target_os = "linux") && evt_type == MOUSE_TYPE_DOWN && is_click_button(buttons));
+    if needed
+        && pressed.iter().any(|key| is_selection_modifier(key))
+        && hbb_common::tokio::runtime::Handle::try_current().is_err()
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_click_button(buttons: i32) -> bool {
+    [
+        MOUSE_BUTTON_LEFT,
+        MOUSE_BUTTON_RIGHT,
+        MOUSE_BUTTON_WHEEL,
+        MOUSE_BUTTON_BACK,
+        MOUSE_BUTTON_FORWARD,
+    ]
+    .contains(&buttons)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_selection_modifier(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Control | Key::RightControl | Key::Shift | Key::RightShift
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn press_click_up_modifiers(
+    buttons: i32,
+    modifiers: &[EnumOrUnknown<ControlKey>],
+    en: &mut Enigo,
+    to_release: &mut Vec<&'static Key>,
+) {
+    if !is_click_button(buttons) {
+        return;
+    }
+    for ck in modifiers.iter() {
+        if let Some(key) = MODIFIER_MAP.get(&ck.value()) {
+            if !is_selection_modifier(key) || get_modifier_state(*key, en) {
+                continue;
+            }
+            match en.key_down(*key) {
+                Ok(()) => {
+                    #[cfg(windows)]
+                    modifier_sleep();
+                    to_release.push(key);
+                }
+                Err(e) => hbb_common::throttled_log!(
+                    Duration::from_secs(60),
+                    warn,
+                    "Failed to press {:?} for a click: {:?}",
+                    key,
+                    e
+                ),
+            }
+        }
     }
 }
 
